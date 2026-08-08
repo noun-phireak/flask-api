@@ -1,0 +1,8 @@
+[managers]
+manager1 ansible_host=18.208.209.83
+manager2 ansible_host=44.200.14.232
+manager3 ansible_host=100.26.148.152
+
+[workers]
+worker1 ansible_host=18.205.3.76
+worker2 ansible_host=100.24.125.200

@@ -1,0 +1,120 @@
+stages:
+  - test
+  - build
+  - scan
+  - deploy
+
+variables:
+  IMAGE: $CI_REGISTRY_IMAGE/api
+  IMAGE_SHA: $CI_REGISTRY_IMAGE/api:$CI_COMMIT_SHORT_SHA
+  DOCKER_DRIVER: overlay2
+  DOCKER_HOST: tcp://docker:2375
+  DOCKER_TLS_CERTDIR: ""
+
+test:
+  stage: test
+  image: python:3.12-slim
+  before_script:
+    - pip install --quiet -r requirements-dev.txt
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop"
+    # - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    # - if: $CI_COMMIT_BRANCH == "feature/my-change"
+  script:
+    - ls -la
+    - pytest -v
+    - |
+      pytest \
+        --junitxml=report.xml \
+        --html=report.html --self-contained-html \
+        --cov=app --cov-report=term --cov-report=xml --cov-report=html
+  coverage: '/^TOTAL.+?(\d+\%)$/'
+  artifacts:
+    when: always
+    expose_as: 'Test and coverage reports'
+    paths:
+      - report.html
+      - htmlcov/
+    reports:
+      junit: report.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+
+build:
+  stage: build
+  image: docker:27
+  services:
+    - docker:27-dind
+  before_script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+  script:
+    - echo $CI_REGISTRY_IMAGE/api
+    - echo $CI_REGISTRY_IMAGE/api:$CI_COMMIT_SHORT_SHA
+    - docker build -t $IMAGE_SHA .
+    - docker images -a
+    - docker push $IMAGE_SHA
+  #   - docker push $IMAGE:latest
+  #   - |
+  #     if [ -n "$CI_COMMIT_TAG" ]; then
+  #       docker tag $IMAGE_SHA $IMAGE:$CI_COMMIT_TAG
+  #       docker push $IMAGE:$CI_COMMIT_TAG
+  #     fi
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop"
+    - if: $CI_COMMIT_TAG
+
+scan:
+  stage: scan
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  variables:
+    TRIVY_USERNAME: $CI_REGISTRY_USER
+    TRIVY_PASSWORD: $CI_REGISTRY_PASSWORD
+  script:
+    - trivy image --exit-code 0 --severity LOW,MEDIUM $IMAGE_SHA
+    - |
+      trivy image --exit-code 0 \
+        --format template --template "@/contrib/html.tpl" \
+        --output trivy-report.html $IMAGE_SHA
+    - trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed $IMAGE_SHA
+  artifacts:
+    when: always
+    expose_as: 'Container scan report'
+    paths:
+      - trivy-report.html
+  allow_failure: true
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop"
+    - if: $CI_COMMIT_TAG
+
+
+.deploy_template:
+  image: python:3.12-slim
+  variables:
+    REGISTRY_USER: $CI_REGISTRY_USER
+    REGISTRY_PASSWORD: $CI_REGISTRY_PASSWORD
+    ANSIBLE_CONFIG: $CI_PROJECT_DIR/ansible.cfg
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq openssh-client >/dev/null
+    - pip install --quiet ansible-core
+    - cp "$SSH_PRIVATE_KEY" private-key.pem
+    - chmod 600 private-key.pem
+  script:
+    - ansible all -m ping
+    - ansible-playbook "$CI_PROJECT_DIR/ansible/deploy.yml"
+  after_script:
+    - rm -f "$CI_PROJECT_DIR/private-key.pem"
+
+deploy:staging:
+  extends: .deploy_template
+  stage: deploy
+  variables:
+    IMAGE_TAG: $CI_COMMIT_SHORT_SHA
+    STACK_NAME: sunrise-staging
+  environment:
+    name: staging
+    url: http://$SWARM_HOST:8000
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop"

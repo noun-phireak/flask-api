@@ -1,0 +1,23 @@
+# Local development only (`docker compose up --build`).
+# For Swarm use stack.yml.
+
+# Pinned explicitly: Compose otherwise derives the project name from the parent
+# directory, so living in a folder called `apps/` would collide with any other
+# `apps/` project on this machine and recreate its containers.
+name: sunrise-weekend
+
+services:
+  api:
+    build: .
+    environment:
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      # Host port is overridable: 8000 is often taken by another local service.
+      - "${API_PORT:-8001}:8000"
+    depends_on:
+      - redis
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"

@@ -1,0 +1,96 @@
+- name: Deploy the Sunrise app to Swarm
+  hosts: managers[0]
+
+  vars:
+    registry: "{{ lookup('env', 'CI_REGISTRY') }}"
+    registry_image: "{{ lookup('env', 'CI_REGISTRY_IMAGE') }}"
+    registry_user: "{{ lookup('env', 'REGISTRY_USER') | default(lookup('env', 'CI_REGISTRY_USER'), true) }}"
+    registry_password: "{{ lookup('env', 'REGISTRY_PASSWORD') | default(lookup('env', 'CI_REGISTRY_PASSWORD'), true) }}"
+    image_tag: "{{ lookup('env', 'IMAGE_TAG') | default('latest', true) }}"
+    stack_name: "{{ lookup('env', 'STACK_NAME') | default('sunrise', true) }}"
+    api_image: "{{ registry_image }}/api:{{ image_tag }}"
+    remote_stack_file: /opt/{{ stack_name }}/stack.yml
+
+  tasks:
+    - name: Show what is about to be deployed
+      ansible.builtin.debug:
+        msg: "Deploying {{ api_image }} as stack '{{ stack_name }}'"
+
+    - name: Log in to the GitLab container registry
+      # --password-stdin keeps the token out of the process list.
+      ansible.builtin.shell:
+        cmd: docker login {{ registry }} -u {{ registry_user | quote }} --password-stdin
+        stdin: "{{ registry_password }}"
+      no_log: true
+      changed_when: false
+
+    - name: Create the folder that holds stack.yml
+      ansible.builtin.file:
+        path: "{{ remote_stack_file | dirname }}"
+        state: directory
+        mode: "0755"
+
+    - name: Copy stack.yml to the manager
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../stack.yml"
+        dest: "{{ remote_stack_file }}"
+        mode: "0644"
+
+    - name: Deploy the stack
+      ansible.builtin.command:
+        cmd: >-
+          docker stack deploy
+          --compose-file {{ remote_stack_file }}
+          --with-registry-auth
+          {{ stack_name }}
+      environment:
+        API_IMAGE: "{{ api_image }}"
+      register: deploy_result
+      changed_when: true
+
+    - name: Show what Docker said
+      ansible.builtin.debug:
+        var: deploy_result.stdout_lines
+
+    - name: Wait for every service to be fully running
+      ansible.builtin.shell:
+        cmd: >-
+          docker stack services {{ stack_name }}
+          --format '{% raw %}{{.Replicas}}{% endraw %}'
+          | awk -F/ '$1 != $2 {n++} END {print n+0}'
+      register: replica_check
+      changed_when: false
+      retries: 24
+      delay: 5
+      until: replica_check.stdout | trim == "0"
+
+    - name: Read back the image Swarm is actually running
+      ansible.builtin.command:
+        cmd: >-
+          docker service inspect {{ stack_name }}_api
+          --format '{% raw %}{{.Spec.TaskTemplate.ContainerSpec.Image}}{% endraw %}'
+      register: running_image
+      changed_when: false
+
+    - name: Compare requested image against running image
+      ansible.builtin.debug:
+        msg:
+          - "requested: {{ api_image }}"
+          - "running:   {{ running_image.stdout }}"
+
+    - name: Fail if the running image is not the one we asked for
+      ansible.builtin.assert:
+        that: running_image.stdout.startswith(api_image)
+        fail_msg: >-
+          Swarm is running '{{ running_image.stdout }}' but we deployed
+          '{{ api_image }}'. API_IMAGE did not reach docker stack deploy.
+
+    - name: Show the running services
+      ansible.builtin.command:
+        cmd: docker stack services {{ stack_name }}
+      register: services
+      changed_when: false
+
+    - name: Final status
+      ansible.builtin.debug:
+        var: services.stdout_lines
